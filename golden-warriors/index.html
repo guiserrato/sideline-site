@@ -1158,6 +1158,11 @@
       for (const player of [...state.fieldQueue, state.assignments.GK].filter(Boolean)) {
         if (lineup.benchQueue.includes(player)) counts[player]++;
       }
+      const oldKeeper = state.assignments.GK;
+      if (oldKeeper && lineup.fieldQueue.includes(oldKeeper)) {
+        // Goalkeeping must not create rest debt when joining the outfield rotation.
+        counts[oldKeeper] = Math.max(...lineup.fieldQueue.map((player) => counts[player]));
+      }
       state.benchTurns = counts;
     }
     function fairExitPool(base, fieldOrder, operations = []) {
@@ -2412,6 +2417,7 @@
           state.arrivalOrder.push(player);
           state.benchQueue.push(player);
         }
+        recordBenchGroups(state, true);
         if (state.gameStarted) {
           state.events.unshift(`${player} ${removing ? "left; position opened" : "arrived; added to bench"}`);
         }
@@ -2578,6 +2584,7 @@
       state.players.push(name);
       state.arrivalOrder.push(name);
       state.benchQueue.push(name);
+      recordBenchGroups(state, true);
       if (state.gameStarted) state.events.unshift(`${name} arrived; added to bench`);
       syncDraftRoster(null);
       field.value = ""; render(); notify(`${name} added to this game`);

@@ -1,4 +1,4 @@
-const CACHE = "sideline-panthers-f4052fa21b55b64c";
+const CACHE = "sideline-panthers-08552236bf311af5";
 const FILES = ["./", "./index.html", "./roster.enc.json", "./manifest.webmanifest", "./logo.png", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png"];
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));

@@ -1,4 +1,4 @@
-const CACHE = "sideline-golden-warriors-7c06aa0a57f7c380";
+const CACHE = "sideline-golden-warriors-275016ec57e2a0de";
 const FILES = ["./", "./index.html", "./roster.enc.json", "./manifest.webmanifest", "./logo.png", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png"];
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));

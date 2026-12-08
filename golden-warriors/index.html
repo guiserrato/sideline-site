@@ -162,6 +162,8 @@
     .queue-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .position-code { flex: 0 0 auto; min-width: 38px; padding: 4px 5px; border: 1px solid var(--cp-border); border-radius: 6px; background: var(--cp-surface-soft); color: var(--cp-text); font-size: .88rem; font-weight: 850; text-align: center; }
     .queue-item .quiet { min-height: 34px; font-size: .76rem; }
+    .queue-item [data-keep-on-field], [data-keep-on-field] { display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 8px; flex: 0 0 44px; }
+    .pinned-marker { display: inline-flex; color: var(--cp-accent); }
     .queue-item [data-queue-move], .queue-item [data-move] { min-width: 44px; min-height: 44px; flex: 0 0 44px; font-size: 1.2rem; border: 1px solid var(--cp-border); border-radius: 8px; }
     .sub-count-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
     .sub-count-controls button { min-width: 44px; min-height: 44px; }
@@ -397,7 +399,7 @@
       assignments: Object.fromEntries(positions.map((pos) => [pos.code, null])),
       fieldQueue: [], benchQueue: [],
       gameStarted: false, draft: null, selected: null, round: 0, half: 1, subsPerPlan: null,
-      extraSubChoices: 0, benchTurns: null, benchGroups: null,
+      extraSubChoices: 0, benchTurns: null, benchGroups: null, keepOnField: new Set(),
       events: [], undoStack: [], savedGames: []
     };
     const $ = (id) => document.getElementById(id);
@@ -514,6 +516,8 @@
           state.positionLayout = positions;
           state.assignments = Object.fromEntries(positions.map((pos) => [pos.code, null]));
         }
+        state.keepOnField = new Set(saved?.keepOnField || []);
+        orderPinnedFieldPlayers(state);
         const draftPreset = formationPresets.find((preset) => preset.id === state.formationDraft?.presetId);
         const expectedDraft = state.formationDraft?.presetId === "default" ? initialPositions :
           draftPreset ? presetLayout(draftPreset) : null;
@@ -596,6 +600,7 @@
         arrivalOrder: [...state.arrivalOrder], notReady: new Set(state.notReady),
         round: state.round, half: state.half, subsPerPlan: state.subsPerPlan,
         extraSubChoices: state.extraSubChoices,
+        keepOnField: new Set(state.keepOnField),
         benchTurns: state.benchTurns ? { ...state.benchTurns } : null,
         benchGroups: state.benchGroups ? state.benchGroups.map((group) => [...group]) : null,
         gameStarted: state.gameStarted, events: [...state.events],
@@ -609,6 +614,9 @@
       clearTimeout(notify.timeout); notify.timeout = setTimeout(() => el.classList.add("hidden"), 3200);
     }
     function go(screen) {
+      if (screen !== state.screen && !["game", "setup"].includes(screen) &&
+          startingChoicesRemain() && !window.confirm(
+            "Positions are still open and ready players have not chosen yet. Leave starting choices? Your draft will stay available from Setup.")) return;
       state.screen = screen; render(); window.scrollTo({ top: 0, behavior: "instant" });
     }
     window.sidelineBack = () => {
@@ -658,12 +666,23 @@
       state.fieldQueue = []; state.benchQueue = []; state.half = 1; state.round = 0;
       state.events = []; state.undoStack = []; state.subsPerPlan = null;
       state.extraSubChoices = 0; state.benchTurns = null;
-      state.benchGroups = null;
+      state.benchGroups = null; state.keepOnField.clear();
+    }
+    function canResumeStarting() {
+      return state.gameStarted && state.round === 0 && state.half === 1 &&
+        positions.some((pos) => !state.assignments[pos.code]);
+    }
+    function startingChoicesRemain(lineup) {
+      return state.draft?.kind === "starting" && Boolean(nextStarter(lineup || preview()));
     }
     function startLineup() {
-      if (state.gameStarted || state.draft) return;
+      if (state.draft?.kind === "starting") { go("game"); return; }
+      if (state.draft || state.gameStarted && !canResumeStarting()) {
+        notify("Starting choices can only resume with open positions before the first sub round or halftime."); return;
+      }
       state.draft = {
-        kind: "starting", base: cloneLineup(state), keeper: null, operations: [], skipped: new Set()
+        kind: "starting", base: cloneLineup(state), keeper: null, operations: [], skipped: new Set(),
+        resuming: state.gameStarted
       };
       syncStartingDraft();
       state.selected = null;
@@ -951,6 +970,7 @@
         assignments, fieldQueue: state.fieldQueue.filter((player) => playing.has(player)),
         benchQueue: [...state.benchQueue, ...draft.benched]
       };
+      orderPinnedFieldPlayers(draft.lineup);
     }
     function formationBenchOrder() {
       const { removed } = formationMapping(positions, state.formationDraft.layout);
@@ -1099,12 +1119,28 @@
       if (outgoing.length) groups.push(outgoing);
       state.benchGroups = groups;
     }
+    function isKeptOnField(player) {
+      return Boolean(player && state.keepOnField?.has(player));
+    }
+    function orderPinnedFieldPlayers(lineup) {
+      lineup.fieldQueue = [...lineup.fieldQueue.filter(isKeptOnField),
+        ...lineup.fieldQueue.filter((player) => !isKeptOnField(player))];
+    }
+    function rotationCapacity(lineup) {
+      return fieldPositions.length - lineup.fieldQueue.filter(isKeptOnField).length;
+    }
+    function protectedSubExit(lineup) {
+      if (!["planned", "halftime"].includes(state.draft?.kind)) return null;
+      return [...state.draft.base.fieldQueue, state.draft.base.assignments.GK]
+        .find((player) => isKeptOnField(player) && lineup.benchQueue.includes(player)) || null;
+    }
     function plannedGroupSize(lineup, notReady = state.notReady) {
       const ready = lineup.benchQueue.filter((player) => !notReady.has(player)).length;
+      const capacity = rotationCapacity(lineup);
       const limit = state.subsPerPlan ??
-        (ready > fieldPositions.length / 2 ? Math.ceil(ready / 2) : ready);
+        (ready > capacity / 2 ? Math.ceil(ready / 2) : ready);
       const available = state.subsPerPlan == null ? automaticBenchPlayers(lineup, notReady).length : ready;
-      return Math.min(available, fieldPositions.length, limit);
+      return Math.min(available, capacity, limit);
     }
     function groupSize() {
       const ready = readyBench(state.draft.base).filter((player) =>
@@ -1112,9 +1148,11 @@
       if (state.draft.kind === "halftime") {
         const outgoingKeeper = state.draft.base.assignments.GK &&
           !state.draft.restOutgoingKeeper ? 1 : 0;
+        const capacity = fieldPositions.length - state.draft.base.fieldQueue
+          .filter((player) => player !== state.draft.keeper && isKeptOnField(player)).length;
         const entrants = ready + outgoingKeeper;
-        const group = entrants > fieldPositions.length / 2 ? Math.ceil(entrants / 2) : entrants;
-        return Math.max(0, group - outgoingKeeper);
+        const group = entrants > capacity / 2 ? Math.ceil(entrants / 2) : entrants;
+        return Math.max(0, Math.min(group, capacity) - outgoingKeeper);
       }
       return plannedGroupSize(state.draft.base);
     }
@@ -1139,7 +1177,7 @@
     }
     function rotationCounts() {
       const counts = Object.assign(Object.create(null), state.benchTurns);
-      const known = state.fieldQueue.filter((player) => counts[player] !== undefined)
+      const known = state.fieldQueue.filter((player) => !isKeptOnField(player) && counts[player] !== undefined)
         .map((player) => counts[player]);
       const baseline = known.length ? Math.min(...known) : 0;
       for (const player of [...state.fieldQueue, state.assignments.GK, ...state.benchQueue].filter(Boolean)) {
@@ -1161,28 +1199,43 @@
       const oldKeeper = state.assignments.GK;
       if (oldKeeper && lineup.fieldQueue.includes(oldKeeper)) {
         // Goalkeeping must not create rest debt when joining the outfield rotation.
-        counts[oldKeeper] = Math.max(...lineup.fieldQueue.map((player) => counts[player]));
+        counts[oldKeeper] = Math.max(counts[oldKeeper],
+          ...lineup.fieldQueue.filter((player) => !isKeptOnField(player)).map((player) => counts[player]));
       }
       state.benchTurns = counts;
     }
-    function fairExitPool(base, fieldOrder, operations = []) {
+    function fairExitPool(base, fieldOrder, operations = [], size = plannedGroupSize(base)) {
       const lineup = cloneLineup(base);
       for (const op of operations) applyOperation(lineup, op);
-      const remaining = fieldOrder.filter((player) => lineup.fieldQueue.includes(player));
+      const needed = size - openFieldPositions(base.assignments).length -
+        fieldOrder.filter((player) => !lineup.fieldQueue.includes(player)).length;
+      if (needed <= 0) return [];
       const counts = rotationCounts();
-      const minimum = Math.min(...remaining.map((player) => counts[player] ?? 0));
-      return remaining.filter((player) => (counts[player] ?? 0) === minimum).reverse();
+      const remaining = fieldOrder.filter((player) =>
+        !isKeptOnField(player) && lineup.fieldQueue.includes(player)).reverse()
+        .sort((a, b) => (counts[a] ?? 0) - (counts[b] ?? 0));
+      const cutoff = counts[remaining[Math.min(needed, remaining.length) - 1]] ?? 0;
+      return remaining.filter((player) => (counts[player] ?? 0) <= cutoff);
     }
     function plannedExitChoices(base, fieldOrder, size, operations = []) {
       const count = Math.max(0, size - openFieldPositions(base.assignments).length);
       if (!count) return [];
-      if (!state.extraSubChoices) return fieldOrder.slice(-count).reverse();
+      if (!state.extraSubChoices) return fieldOrder.filter((player) => !isKeptOnField(player))
+        .slice(-count).reverse();
       const lineup = cloneLineup(base);
       for (const op of operations) applyOperation(lineup, op);
       const used = fieldOrder.filter((player) => !lineup.fieldQueue.includes(player)).reverse();
       const needed = Math.max(0, count - used.length);
-      return [...used, ...(needed ? fairExitPool(base, fieldOrder, operations)
+      return [...used, ...(needed ? fairExitPool(base, fieldOrder, operations, size)
         .slice(0, needed + state.extraSubChoices) : [])];
+    }
+    function pendingFairExits(lineup) {
+      if (state.draft?.kind !== "planned" || !state.extraSubChoices) return [];
+      const counts = rotationCounts();
+      const outgoing = state.draft.fieldOrder.filter((player) => !lineup.fieldQueue.includes(player));
+      const highest = Math.max(...outgoing.map((player) => counts[player] ?? 0));
+      return state.draft.fieldOrder.filter((player) =>
+        !isKeptOnField(player) && lineup.fieldQueue.includes(player) && (counts[player] ?? 0) < highest).reverse();
     }
     function dueOut() {
       if (!state.draft || !["planned", "halftime"].includes(state.draft.kind)) return [];
@@ -1201,7 +1254,7 @@
       const count = Math.max(0, groupSize() + (keeperNeedsFieldSpot ? 1 : 0) - vacancies);
       if (!count) return [];
       return (state.draft.fieldOrder || state.draft.base.fieldQueue)
-        .filter((player) => player !== state.draft.keeper)
+        .filter((player) => player !== state.draft.keeper && !isKeptOnField(player))
         .slice(-count).reverse();
     }
     function planReconciliation({
@@ -1217,6 +1270,7 @@
       const size = plannedGroupSize(draft.base, notReady);
       const eligible = state.subsPerPlan == null ? automaticBenchPlayers(draft.base, notReady) :
         draft.base.benchQueue.filter((player) => !notReady.has(player));
+      const counts = rotationCounts();
       const offered = (operations = []) =>
         plannedExitChoices(draft.base, fieldOrder, size, operations);
       for (const change of exits) {
@@ -1224,8 +1278,9 @@
         const from = fieldOrder.indexOf(change.outgoing);
         const to = fieldOrder.indexOf(change.replacement);
         if (from < 0 || to < 0 || !current.includes(change.outgoing) ||
-            current.includes(change.replacement) ||
-            state.extraSubChoices && !fairExitPool(draft.base, fieldOrder).includes(change.replacement)) {
+            current.includes(change.replacement) || isKeptOnField(change.replacement) ||
+            state.extraSubChoices && (counts[change.outgoing] !== counts[change.replacement] ||
+              !fairExitPool(draft.base, fieldOrder, [], size).includes(change.replacement))) {
           canceled.push({ type: "exit", change }); continue;
         }
         [fieldOrder[from], fieldOrder[to]] = [fieldOrder[to], fieldOrder[from]];
@@ -1360,12 +1415,12 @@
       const draft = state.draft;
       if (draft?.kind !== "planned") return;
       const ready = readyBench(draft.base).length;
-      if (!ready || ready > fieldPositions.length / 2 ||
+      if (!ready || ready > rotationCapacity(draft.base) / 2 ||
           plannedGroupSize(draft.base) !== ready) return;
       const incoming = draft.base.benchQueue.filter((player) => lineup.fieldQueue.includes(player));
       if (!incoming.length) return;
       // A shared divisor can lock players into the same choosing slots without a shift.
-      let divisor = fieldPositions.length, remainder = ready;
+      let divisor = rotationCapacity(draft.base), remainder = ready;
       while (remainder) [divisor, remainder] = [remainder, divisor % remainder];
       if (divisor > 1) incoming.push(incoming.shift());
       lineup.fieldQueue = [...incoming, ...lineup.fieldQueue.filter((player) => !incoming.includes(player))];
@@ -1409,6 +1464,7 @@
           lineup.fieldQueue = [oldKeeper, ...lineup.fieldQueue.filter((player) => player !== oldKeeper)];
         }
       }
+      orderPinnedFieldPlayers(lineup);
       return { ...lineup, descriptions };
     }
     function keeperNeedsChoice() {
@@ -1457,7 +1513,9 @@
       if (lineup.fieldQueue.includes(player) || lineup.assignments.GK === player) {
         const current = posFor(lineup.assignments, player);
         return [
-          ...fieldPositions.filter((pos) => pos.code !== current).map((pos) => pos.code),
+          ...fieldPositions.filter((pos) => pos.code !== current &&
+            (state.draft.kind === "lineup" || current && current !== "GK" ||
+              !isKeptOnField(lineup.assignments[pos.code]))).map((pos) => pos.code),
           ...(!lineup.assignments.GK && state.draft.kind === "lineup" ? ["GK"] : [])
         ];
       }
@@ -1467,15 +1525,18 @@
       const offered = dueOut();
       return [
         ...fieldPositions.filter((pos) =>
-          (!lineup.assignments[pos.code] && lineup.fieldQueue.length < fieldPositions.length) ||
+          (state.draft.kind === "lineup" || !isKeptOnField(lineup.assignments[pos.code])) &&
+          ((!lineup.assignments[pos.code] && lineup.fieldQueue.length < fieldPositions.length) ||
           (state.draft.kind === "lineup" && lineup.assignments[pos.code]) ||
-          (state.draft.kind !== "lineup" && offered.includes(lineup.assignments[pos.code])))
+          (state.draft.kind !== "lineup" && offered.includes(lineup.assignments[pos.code]))))
           .map((pos) => pos.code),
         ...(state.draft.kind === "lineup" ? ["GK"] : [])
       ];
     }
     function canConfirm(lineup) {
       if (!state.draft) return false;
+      if (protectedSubExit(lineup)) return false;
+      if (pendingFairExits(lineup).length) return false;
       const { kind, operations, keeper } = state.draft;
       if (kind === "lineup" && operations.length !== 1) return false;
       if (kind === "halftime" && (!keeper || keeperNeedsChoice())) return false;
@@ -1529,9 +1590,11 @@
               ${side === "field" ? `aria-label="${esc(labelFor(posFor(lineup.assignments, name)) || "Field")} · ${esc(name)}"` : ""}
               ${canSelect ? "" : "disabled"}>${esc(name)}</button>
             ${reorder ? `<button class="quiet" data-queue-move="${esc(name)}" data-queue="${side}" data-direction="-1"
-              ${state.draft || i === 0 ? "disabled" : ""} aria-label="Move ${esc(name)} up in ${side} queue">↑</button>
+              ${state.draft || i === 0 || isKeptOnField(name) || isKeptOnField(list[i - 1]) ? "disabled" : ""} aria-label="Move ${esc(name)} up in ${side} queue">↑</button>
               <button class="quiet" data-queue-move="${esc(name)}" data-queue="${side}" data-direction="1"
-              ${state.draft || i === list.length - 1 ? "disabled" : ""} aria-label="Move ${esc(name)} down in ${side} queue">↓</button>` : ""}
+              ${state.draft || i === list.length - 1 || isKeptOnField(name) || isKeptOnField(list[i + 1]) ? "disabled" : ""} aria-label="Move ${esc(name)} down in ${side} queue">↓</button>` : ""}
+            ${reorder ? keepOnFieldControl(name) :
+              isKeptOnField(name) ? `<span class="pinned-marker" role="img" aria-label="Pinned" title="Pinned">${pinIcon()}</span>` : ""}
             ${reorder && waiting ? '<span class="pill warning">Waiting</span>' : ""}
             ${side === "field" || reorder ? "" :
               skipped ? `<button class="quiet" data-resume="${esc(name)}">Include</button>` :
@@ -1639,6 +1702,7 @@
       const present = state.arrivalOrder;
       const ordered = present.filter((player) => player !== state.draft?.keeper);
       const editable = !state.gameStarted && (!state.draft || state.draft.kind === "starting");
+      const resume = state.draft?.kind === "starting" || !state.draft && canResumeStarting();
       return `<div class="grid cols"><section class="card"><div class="card-head"><h2>Players here today</h2><span class="pill">${present.length} here</span></div>
         <div class="grid two">${state.players.map((name) => `<div class="row">
           <div class="person">${avatar(name)}<div><span class="name">${esc(name)}</span>
@@ -1657,13 +1721,17 @@
         <p class="muted">${state.gameStarted ? "Move players up or down to adjust who comes off next. Positions stay unchanged; the bottom player is next out. Changes save immediately and can be undone in History." :
           "Checked-in players choose in arrival order. Choose the goalkeeper on Game whenever you're ready."}</p>
         <div class="subtext">Goalkeeper: ${esc(state.draft?.keeper || state.assignments.GK || "Not chosen yet")}</div>
+        ${state.gameStarted && state.assignments.GK ? keepOnFieldControl(state.assignments.GK) : ""}
+        ${state.gameStarted ? '<p class="subtext">Pin players to keep them at the top and skip planned substitutions and halftime exits. Unpin to reorder them. Manual lineup and formation changes are still allowed.</p>' : ""}
         ${editable ? `<div class="stack" style="margin-top:12px">${ordered.length ? ordered.slice(0, fieldPositions.length).map((player, i) =>
           `<div class="queue-item"><span class="num">${i + 1}</span><span class="name">${esc(player)}</span>
             <button class="quiet" data-move="${esc(player)}" ${i === 0 ? "disabled" : ""} aria-label="Move ${esc(player)} earlier">↑</button></div>`).join("") :
             '<div class="notice">No field players checked in yet.</div>'}</div>
           ${ordered.length > fieldPositions.length ? `<div class="subtext" style="margin-top:12px">Bench at kickoff, in order: ${ordered.slice(fieldPositions.length).map(esc).join(", ")}</div>` : ""}` :
           `<div style="margin-top:12px">${queue(state, "field", false, state.gameStarted)}</div>`}
-        <div class="actions">${editable && !state.draft
+        <div class="actions">${resume
+          ? button("Resume starting choices →", "start-lineup", "primary")
+          : editable && !state.draft
           ? button("Choose starting positions →", "start-lineup", "primary")
           : button("Back to Game →", "game", "primary")}</div>
       </section>${state.gameStarted ? `<section class="card"><h2>Bench order</h2>
@@ -1677,6 +1745,34 @@
         ${state.draft ? '<p class="subtext">Save or discard pending lineup choices to edit the formation.</p>' : ""}
       </section>${substitutionSettings()}</div></div>`;
     }
+    function pinIcon() {
+      return '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M8 3h8M9 3v6l-3 4v2h12v-2l-3-4V3M12 15v7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    function keepOnFieldControl(player) {
+      return `<button class="${isKeptOnField(player) ? "primary" : "quiet"}"
+        data-keep-on-field="${esc(player)}" aria-label="${isKeptOnField(player) ? "Unpin" : "Pin"} ${esc(player)}"
+        title="${isKeptOnField(player) ? "Unpin: allow planned and halftime exits" : "Pin: exclude from planned and halftime exits"}"
+        aria-pressed="${isKeptOnField(player)}" ${state.draft || state.formationDraft ? "disabled" : ""}>${pinIcon()}</button>`;
+    }
+    function toggleKeepOnField(player) {
+      if (state.draft || state.formationDraft) {
+        notify("Save or discard pending choices before changing pins."); return;
+      }
+      if (!state.gameStarted || !state.arrivalOrder.includes(player)) {
+        notify("Choose a checked-in player in the current game."); return;
+      }
+      rememberChange();
+      isKeptOnField(player) ? state.keepOnField.delete(player) : state.keepOnField.add(player);
+      if (isKeptOnField(player)) {
+        const queue = state.fieldQueue.includes(player) ? state.fieldQueue : state.benchQueue;
+        const index = queue.indexOf(player);
+        if (index >= 0) queue.unshift(...queue.splice(index, 1));
+      }
+      orderPinnedFieldPlayers(state);
+      recordBenchGroups(state, true);
+      state.events.unshift(`${isKeptOnField(player) ? "Pinned" : "Unpinned"}: ${player}`);
+      render();
+    }
     function moveQueuePlayer(side, player, direction) {
       if (!state.gameStarted || state.draft) {
         notify("Save or discard the current draft before changing queue order."); return;
@@ -1686,6 +1782,9 @@
       const target = index + direction;
       if (!list || ![-1, 1].includes(direction) || index < 0 || target < 0 || target >= list.length) {
         notify("Choose an available queue move."); return;
+      }
+      if (isKeptOnField(player) || isKeptOnField(list[target])) {
+        notify("Unpin the player before changing their queue position."); return;
       }
       rememberChange();
       [list[index], list[target]] = [list[target], list[index]];
@@ -1723,6 +1822,8 @@
       const due = dueOut();
       const open = openFieldPositions(draft.base.assignments);
       const picked = chosenEntrants();
+      const required = pendingFairExits(lineup);
+      const counts = rotationCounts();
       const options = selected ? optionsFor(lineup, selected) : [];
       const position = selected ? posFor(lineup.assignments, selected) : "";
       const choosing = selected && draft.base.benchQueue.includes(selected) &&
@@ -1774,6 +1875,10 @@
           <div class="bench-picker">${draft.base.benchQueue.filter((name) => state.arrivalOrder.includes(name))
             .map(chooser).join("") || '<div class="notice">No bench players here.</div>'}</div>
           <div class="bench-detail">${selectedOptions}</div>
+          ${!rotationCapacity(draft.base)
+            ? '<div class="notice">No rotation space is available. Unpin a player in Setup to allow a substitution.</div>' : ""}
+          ${required.length ? `<div class="notice">To keep bench turns fair, also bring off:
+            ${required.map(esc).join(", ")}. Choose their positions next, or cancel the later-rested exit.</div>` : ""}
         </section>
         <section class="card"><div class="card-head"><h2>${state.extraSubChoices ? "Exit choices" : "Next out"} <small>· tap to change</small></h2>
           <span class="pill">${due.length} ${state.extraSubChoices ? "choices" : "out"} · ${open.length} open</span></div>
@@ -1816,8 +1921,9 @@
           ${draft.outgoingEdit != null && due[draft.outgoingEdit] &&
             lineup.fieldQueue.includes(due[draft.outgoingEdit]) ?
             `<div class="sub-options"><div class="subtext">Replace ${esc(due[draft.outgoingEdit])} with:</div>
-              ${draft.fieldOrder.filter((name) => !due.includes(name) &&
+              ${draft.fieldOrder.filter((name) => !due.includes(name) && !isKeptOnField(name) &&
                 lineup.fieldQueue.includes(name) && (!state.extraSubChoices ||
+                  counts[name] === counts[due[draft.outgoingEdit]] &&
                   fairExitPool(draft.base, draft.fieldOrder, draft.operations).includes(name))).reverse().map((name) =>
                 `<button class="exit-row" data-exit-replacement="${esc(name)}">
                   <b>${esc(name)} · ${esc(displayFor(posFor(lineup.assignments, name)))}</b>
@@ -1899,7 +2005,9 @@
           ${button("Discard", "discard", "quiet")}</div></aside>`;
     }
     function startingKeeperOptions(lineup) {
-      return state.arrivalOrder.map((name) => ({ name, position: posFor(lineup.assignments, name) }))
+      return state.arrivalOrder.filter((name) =>
+        !state.draft.resuming || state.draft.base.benchQueue.includes(name))
+        .map((name) => ({ name, position: posFor(lineup.assignments, name) }))
         .sort((a, b) => Number(Boolean(a.position)) - Number(Boolean(b.position)))
         .map(({ name, position }) => `<option value="${esc(name)}" ${state.draft.keeper === name ? "selected" : ""}>${esc(name)}${position ? ` · ${esc(displayFor(position))}` : ""}</option>`).join("");
     }
@@ -1914,7 +2022,9 @@
       if (draft.kind === "halftime" && !draft.keeper) {
         prompt = `<section class="card accent"><h2>Choose the next goalkeeper</h2>
           <p class="muted">Pick anyone checked in. ${draft.base.assignments.GK
-            ? "The outgoing goalkeeper can choose a field position or rest on the bench."
+            ? isKeptOnField(draft.base.assignments.GK)
+              ? "The outgoing goalkeeper is pinned; they must choose a field position."
+              : "The outgoing goalkeeper can choose a field position or rest on the bench."
             : "The goalkeeper spot is open; ready bench players choose field positions afterward."}</p>
           <div class="subtext">ON THE FIELD</div>
           <div class="choice-grid">${draft.base.fieldQueue.map((name) =>
@@ -1928,7 +2038,9 @@
             '<div class="notice">No bench players yet.</div>'}</div></section>`;
       } else {
         const hint = keeperNeedsChoice()
-          ? "Outgoing goalkeeper chooses a field position or rests on the bench" :
+          ? isKeptOnField(draft.base.assignments.GK)
+            ? "Pinned goalkeeper: choose a field position"
+            : "Outgoing goalkeeper chooses a field position or rests on the bench" :
           draft.kind === "starting"
             ? "Choose in arrival order · remove a pending choice to change it" :
           current && originalBench().includes(current) ? "Ready bench player chooses a position" :
@@ -1942,7 +2054,7 @@
             ? `<div class="notice">${esc(draft.base.assignments.GK)} starts the half on the bench as Waiting.
               ${button("Choose field instead", "cancel-keeper-rest", "quiet")}</div>` : ""}
           ${keeperNeedsChoice() ? `<div class="choice-grid"><button class="choice"
-            data-action="rest-keeper"><b>Rest ${esc(draft.base.assignments.GK)}</b>
+            data-action="rest-keeper" ${isKeptOnField(draft.base.assignments.GK) ? "disabled" : ""}><b>Rest ${esc(draft.base.assignments.GK)}</b>
             <small>Start the second half on the bench · Waiting</small></button></div>` : ""}
           ${current ? `<div class="choice-grid ${draft.kind === "starting" ? "starting-position-grid" : ""}">${options.map((code) => {
             const occupant = lineup.assignments[code];
@@ -1964,19 +2076,25 @@
             ? "Check in another player in Setup, or save with the lineup you have."
             : "Tap a field or bench player to make a change."}</div>`}
           ${current && posFor(lineup.assignments, current)
-            ? `<div class="actions">${button(`Move ${esc(current)} to bench`, "move-to-bench")}</div>` : ""}
+            ? `<div class="actions">${button(`Move ${esc(current)} to bench`, "move-to-bench", "secondary",
+              isKeptOnField(current) ? "disabled" : "")}</div>` : ""}
           ${draft.kind === "starting" ? `<p class="subtext">${fieldPositions.filter((pos) => lineup.assignments[pos.code]).length} of ${fieldPositions.length} field positions assigned</p>` : ""}
         </section>`;
       }
       const startingKeeper = draft.kind === "starting" ? `<section class="card">
         <div class="card-head"><h2>Goalkeeper</h2><span class="pill ${draft.keeper ? "pending" : ""}">
-          ${esc(draft.keeper || "Not chosen yet")}</span></div>
-        <label class="subtext" for="starting-keeper">Choose any checked-in player, now or later</label>
+          ${esc(draft.keeper || draft.base.assignments.GK || "Not chosen yet")}</span></div>
+        ${draft.resuming && draft.base.assignments.GK
+          ? '<p class="subtext">The saved goalkeeper stays in place. Use a manual lineup change to change them.</p>'
+          : `
+        <label class="subtext" for="starting-keeper">${draft.resuming
+          ? "Choose an unassigned player" : "Choose any checked-in player, now or later"}</label>
         <select id="starting-keeper" style="width:100%;margin-top:6px">
           <option value="" ${draft.keeper ? "" : "selected"}>Choose goalkeeper</option>
           ${startingKeeperOptions(lineup)}
-        </select><p class="subtext">Unassigned players first; assigned players show their position.
-          Choose here or tap GK on the field. Moving an assigned player to GK opens their spot.</p>
+        </select><p class="subtext">${draft.resuming
+          ? "Saved positions stay in place. Choose here or tap the open GK spot."
+          : "Unassigned players first; assigned players show their position. Choose here or tap GK on the field. Moving an assigned player to GK opens their spot."}</p>`}
       </section>` : "";
       const keeperChoice = Boolean(draft.keeper);
       const restChoice = draft.kind === "halftime" && draft.restOutgoingKeeper &&
@@ -1994,7 +2112,8 @@
             '<div class="notice">Choices will appear here. Nothing changes until Save and Close.</div>'}
           ${fieldPositions.some((pos) => !lineup.assignments[pos.code])
             ? `<p class="subtext">Open positions: ${fieldPositions.filter((pos) => !lineup.assignments[pos.code])
-              .map((pos) => pos.display).join(", ")} · can remain open</p>` : ""}
+              .map((pos) => pos.display).join(", ")}${draft.kind === "starting"
+                ? " · saving early asks for confirmation if ready players can still choose" : " · can remain open"}</p>` : ""}
         </section>
         <section class="card"><div class="card-head"><h2>Bench · choice order</h2>
             <span class="subtext">${draft.kind === "halftime" && draft.restOutgoingKeeper
@@ -2073,8 +2192,10 @@
       } else if (state.screen === "game") {
         action = button("Plan subs", "planned", "primary top-action") +
           button("Halftime", "halftime", "secondary top-action");
-      } else if (state.screen === "setup" && !state.gameStarted && !state.draft) {
-        action = button("Choose positions", "start-lineup", "primary top-action");
+      } else if (state.screen === "setup" && (!state.gameStarted && !state.draft ||
+          state.draft?.kind === "starting" || !state.draft && canResumeStarting())) {
+        action = button(state.gameStarted || state.draft ? "Resume starting choices" : "Choose positions",
+          "start-lineup", "primary top-action");
       } else {
         action = button(state.screen === "home" ? "New game" : "Game",
           state.screen === "home" ? "new-game" : "game", "primary top-action");
@@ -2104,6 +2225,10 @@
     }
     function chooseStartingKeeper(name) {
       if (state.draft?.kind !== "starting") return;
+      if (state.draft.resuming && (state.draft.base.assignments.GK ||
+          name && !state.draft.base.benchQueue.includes(name))) {
+        notify("Saved positions stay in place. Choose an unassigned player for an open goalkeeper spot."); return;
+      }
       if (name && !state.arrivalOrder.includes(name)) {
         notify("Check in this player before choosing them as goalkeeper."); return;
       }
@@ -2175,10 +2300,12 @@
       const slot = state.draft.outgoingEdit;
       const outgoing = dueOut()[slot];
       const lineup = preview();
+      const counts = rotationCounts();
       if (slot == null || !outgoing || !lineup.fieldQueue.includes(outgoing) ||
-          !state.draft.fieldOrder.includes(replacement) ||
-          state.extraSubChoices && !fairExitPool(state.draft.base,
-            state.draft.fieldOrder, state.draft.operations).includes(replacement) ||
+          !state.draft.fieldOrder.includes(replacement) || isKeptOnField(replacement) ||
+          state.extraSubChoices && (counts[outgoing] !== counts[replacement] ||
+            !fairExitPool(state.draft.base,
+              state.draft.fieldOrder, state.draft.operations).includes(replacement)) ||
           dueOut().includes(replacement) || !lineup.fieldQueue.includes(replacement)) {
         notify("Choose a field player not already due out."); return;
       }
@@ -2196,6 +2323,9 @@
       if (!player || !posFor(lineup.assignments, player)) {
         notify("Choose a player on the field first."); return;
       }
+      if (state.draft.kind !== "lineup" && isKeptOnField(player)) {
+        notify("This player is pinned. Use a manual lineup change or unpin them in Setup."); return;
+      }
       if (state.draft.kind === "lineup") {
         setLineupChoice({ type: "bench", player });
         return;
@@ -2210,8 +2340,13 @@
     function confirmDraft() {
       if (!state.draft) return;
       const lineup = preview();
+      if (protectedSubExit(lineup)) {
+        notify("Pinned players cannot be subbed out here. Use a manual lineup change or unpin them in Setup."); return;
+      }
       if (!canConfirm(lineup)) { notify("Resolve the selected player or queue before saving."); return; }
       const kind = state.draft.kind;
+      if (startingChoicesRemain(lineup) && !window.confirm(
+        "Positions are still open and ready players have not chosen yet. Save this incomplete starting lineup anyway? You can resume from Setup before the first sub round or halftime.")) return;
       rememberChange();
       recordBenchTurns(lineup, kind === "starting");
       recordBenchGroups(lineup, kind === "starting" || kind === "halftime");
@@ -2232,7 +2367,8 @@
       if (kind === "halftime") state.half = 2;
       if (kind === "starting") state.gameStarted = true;
       const prefix = kind === "planned" && chosenEntrants().length ? `Round ${state.round}` :
-        kind === "halftime" ? "Halftime" : kind === "starting" ? "Kickoff" :
+        kind === "halftime" ? "Halftime" : kind === "starting"
+          ? state.draft.resuming ? "Starting lineup updated" : "Kickoff" :
         "Lineup change";
       state.events.unshift(`${prefix}: ${lineup.descriptions.join("; ") ||
         (kind === "planned" ? "Next-out priority updated" : "Lineup saved")}`);
@@ -2260,6 +2396,7 @@
         return;
       }
       const element = event.target.closest("button"); if (!element) return;
+      if (element.dataset.keepOnField) { toggleKeepOnField(element.dataset.keepOnField); return; }
       if (state.draft?.pendingWait) {
         const player = state.draft.pendingWait.player;
         if (element.dataset.action === "cancel-wait") {
@@ -2476,6 +2613,9 @@
         state.draft.operations = []; render(); return;
       }
       if (action === "rest-keeper" && keeperNeedsChoice()) {
+        if (isKeptOnField(state.draft.base.assignments.GK)) {
+          notify("This goalkeeper is pinned. Choose a field position or unpin them in Setup."); return;
+        }
         state.draft.restOutgoingKeeper = true; state.selected = null; render(); return;
       }
       if (action === "remove-keeper-choice" && state.draft?.keeper &&
@@ -2514,6 +2654,8 @@
         removePendingChoice(index); return;
       }
       if (action === "discard" && state.draft) {
+        if (startingChoicesRemain() && !window.confirm(
+          "Positions are still open and ready players have not chosen yet. Discard these starting choices?")) return;
         if (state.draft.kind === "starting") { state.draft = null; state.selected = null; go("setup"); }
         else { state.draft = null; state.selected = null; go("game"); }
         return;
@@ -2527,6 +2669,7 @@
         state.round = previous.round; state.half = previous.half;
         state.subsPerPlan = previous.subsPerPlan ?? null;
         state.extraSubChoices = previous.extraSubChoices ?? 0;
+        state.keepOnField = new Set(previous.keepOnField || []);
         state.benchTurns = previous.benchTurns ? { ...previous.benchTurns } : null;
         state.benchGroups = previous.benchGroups ? previous.benchGroups.map((group) => [...group]) : null;
         state.gameStarted = previous.gameStarted; state.events = previous.events;
